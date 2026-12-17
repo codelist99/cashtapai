@@ -4,6 +4,14 @@
   const buttonText='COMPLETE SECURE ORDER — $17.00',fail=message=>{processing=false;errorBox.textContent=message;button.disabled=false;button.textContent=buttonText};
   const customer=()=>({first_name:byId('firstName').value.trim(),last_name:byId('lastName').value.trim(),email:byId('email').value.trim(),phone:byId('phone').value.trim(),address:byId('address').value.trim(),city:byId('city').value.trim(),state:byId('state').value.trim(),zip:byId('zip').value.trim()});
   const normalizePhone=value=>{const digits=String(value||'').replace(/\D/g,'');return digits.length===10?`+1${digits}`:digits.startsWith('1')&&digits.length===11?`+${digits}`:String(value||'').trim()};
+  async function ensureField(setter,getter,value,label){
+    for(let attempt=0;attempt<4;attempt++){
+      await setter.call(checkout,value);await wait(150);
+      const stored=await getter.call(checkout).catch(()=>null);
+      if(String(stored||'').trim().toLowerCase()===String(value).trim().toLowerCase())return;
+    }
+    throw Error(`Your ${label} did not reach the secure payment form. Please try again.`);
+  }
   async function complete(transactionId){
     if(!transactionId)throw Error('Payment was approved, but the confirmation number was missing. Please contact support.');
     localStorage.setItem('cashtap_pending_commas_transaction',String(transactionId));
@@ -25,13 +33,20 @@
     byId('consent').nextElementSibling.textContent='I authorize this $17 one-time charge and securely storing my payment method with Commas for optional one-click upgrades I choose on subsequent pages.';
     document.querySelector('.fine').textContent='Your card details are tokenized directly by Commas and are never stored on this website.';
     checkout=PaymentCheckout.create({creatorId:config.creatorId,productId:config.productId,checkoutSessionSecret:config.checkoutSessionSecret,environment:'production',showSubmitButton:false,collectPhone:false,containerOptions:{width:'100%',height:'300px'},theme:{theme:'light',accent_color:'#16a34a',show_product_info:false,show_coupon_row:false,product_layout:'right',fields:{email:{hide:true},first_name:{hide:true},last_name:{hide:true},phone:{hide:true},address:{hide:true}}}});
-    checkout.attachToElement(container);checkout.on('checkout:success',async data=>{try{await complete(data?.transactionId||data?.transaction_id)}catch(error){fail(error.message)}});checkout.on('checkout:error',event=>fail(event?.message||event?.data?.errorMessage||'Checkout could not load.'));checkout.on('form:submission_error',event=>fail(event?.data?.errorMessage||event?.message||'Payment could not be completed.'));
+    checkout.attachToElement(container);checkout.on('checkout:success',async data=>{try{await complete(data?.transactionId||data?.transaction_id)}catch(error){fail(error.message)}});checkout.on('checkout:error',event=>fail(event?.message||event?.data?.errorMessage||'Checkout could not load.'));checkout.on('form:submission_error',event=>fail(event?.data?.errorMessage||event?.errorMessage||event?.message||'Payment could not be completed.'));checkout.on('form:validation',event=>{const errors=event?.errors||event?.data?.errors;if(event?.valid===false||event?.isValid===false||errors?.length)fail(errors?.[0]?.message||'Complete your card information and try again.')});
     await checkout.init();ready=true;button.disabled=false;button.textContent=buttonText;
   }
   form.addEventListener('submit',async event=>{
     event.preventDefault();if(processing||!config)return;if(!form.reportValidity())return;if(!ready||!checkout?.isFormReady())return fail('The secure payment form is still loading. Please wait a moment.');
     processing=true;errorBox.textContent='';button.disabled=true;button.textContent='SECURELY PROCESSING…';const details=customer();window.FDIDCaptureEmail?.(details.email);
-    try{await Promise.all([checkout.setEmail(details.email),checkout.setFirstName(details.first_name),checkout.setLastName(details.last_name),checkout.setPhone(normalizePhone(details.phone)),checkout.setAddress({country:'US',line1:details.address,city:details.city,state:details.state,postal_code:details.zip})]);checkout.submitForm({paymentMethod:'card',forceValidation:true})}catch(error){fail(error.message||'Payment could not be completed.')}
+    try{
+      await ensureField(checkout.setFirstName,checkout.getFirstName,details.first_name,'first name');
+      await ensureField(checkout.setLastName,checkout.getLastName,details.last_name,'last name');
+      await ensureField(checkout.setEmail,checkout.getEmail,details.email,'email');
+      await ensureField(checkout.setPhone,checkout.getPhone,normalizePhone(details.phone),'phone number');
+      await checkout.setAddress({country:'US',line1:details.address,city:details.city,state:details.state,postal_code:details.zip});await wait(250);
+      checkout.submitForm({paymentMethod:'card',forceValidation:true});
+    }catch(error){fail(error.message||'Payment could not be completed.')}
   });
   fetch('/api/checkout/config').then(async response=>{const data=await response.json();if(!response.ok)throw Error(data.error||'Checkout unavailable');return data}).then(data=>{config=data;return mount()}).then(async()=>{const pending=localStorage.getItem('cashtap_pending_commas_transaction');if(pending){processing=true;button.disabled=true;button.textContent='RESTORING YOUR APPROVED ORDER…';await complete(pending)}}).catch(error=>fail(error.message));
 })();
