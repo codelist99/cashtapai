@@ -29,8 +29,20 @@
 
     const discounted = new URL(link.href).searchParams.has('cid');
     const product = `oto${oto[1]}${discounted ? '_discount' : ''}`;
-    const previous = link.style.pointerEvents;
+    if (link.dataset.ctaProcessing === 'true') return;
+    const previous = {
+      html: link.innerHTML,
+      pointerEvents: link.style.pointerEvents,
+      opacity: link.style.opacity,
+      cursor: link.style.cursor
+    };
+    link.dataset.ctaProcessing = 'true';
+    link.setAttribute('aria-busy', 'true');
+    link.setAttribute('aria-disabled', 'true');
     link.style.pointerEvents = 'none';
+    link.style.opacity = '.72';
+    link.style.cursor = 'wait';
+    link.innerHTML = '<span style="display:inline-flex;align-items:center;justify-content:center;gap:.5em;width:100%">PROCESSING…</span>';
     try {
       const response = await fetch('/api/purchase', {
         method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({product})
@@ -39,7 +51,13 @@
       if (!response.ok) throw new Error(data.error || 'The upgrade could not be completed');
       location.assign(withQuery(data.next));
     } catch(error) {
-      link.style.pointerEvents = previous;
+      link.innerHTML = previous.html;
+      link.style.pointerEvents = previous.pointerEvents;
+      link.style.opacity = previous.opacity;
+      link.style.cursor = previous.cursor;
+      delete link.dataset.ctaProcessing;
+      link.removeAttribute('aria-busy');
+      link.removeAttribute('aria-disabled');
       alert(error.message);
     }
   }, true);
