@@ -14,6 +14,32 @@ const root = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.env.PORT || 3000);
 const owner = 'e9cd97bc-7bc8-4a23-bb2f-224a56a84d6b';
 const secret = process.env.SESSION_SECRET || process.env.AUTHORIZE_NET_TRANSACTION_KEY || process.env.NMI_PRIVATE_KEY || 'configure-session-secret';
+const commasBase='https://www.fanbasis.com/public-api',commasCreator='impact-edge-llc',commasFrontProduct=process.env.COMMAS_FRONT_PRODUCT_ID||'84xY3';
+async function commasRequest(route,{method='GET',body:payload,idempotencyKey}={}){
+  const attempts=method==='GET'&&route.startsWith('/transactions/')?12:1;let lastError;
+  for(let attempt=0;attempt<attempts;attempt++){
+    const response=await fetch(`${commasBase}${route}`,{method,headers:{'x-api-key':process.env.COMMAS_API_KEY||'',...(payload?{'content-type':'application/json'}:{}),...(idempotencyKey?{'idempotency-key':idempotencyKey}:{})},body:payload?JSON.stringify(payload):undefined}),result=await response.json().catch(()=>({}));
+    if(response.ok)return result.data;
+    lastError=Object.assign(Error(result.message||`Commas request failed (${response.status})`),{status:response.status,details:result});
+    if(![404,409,429].includes(response.status)&&response.status<500)throw lastError;
+    if(attempt<attempts-1)await new Promise(resolve=>setTimeout(resolve,Math.min(1000+attempt*500,5000)));
+  }
+  throw lastError;
+}
+async function commasProfile(email){
+  for(let attempt=0;attempt<4;attempt++){
+    const found=await commasRequest(`/customers?search=${encodeURIComponent(email)}&per_page=20`),customers=found.customers||found.data||[],customer=customers.find(item=>String(item.email||'').toLowerCase()===String(email).toLowerCase());
+    if(customer){const methods=await commasRequest(`/customers/${encodeURIComponent(customer.id)}/payment-methods`),paymentMethods=methods.payment_methods||[],payment=paymentMethods.find(item=>item.is_default)||paymentMethods[0];if(payment)return{customerId:String(customer.id),paymentMethodId:String(payment.id||payment.payment_method_uuid)}}
+    if(attempt<3)await new Promise(resolve=>setTimeout(resolve,1500));
+  }
+  throw Error('Your saved payment method is not ready yet. Please wait a moment and try again.');
+}
+async function commasCharge({customerId,paymentMethodId,product,orderId}){
+  const data=await commasRequest(`/customers/${encodeURIComponent(customerId)}/charge`,{method:'POST',idempotencyKey:`cashtap-${orderId}-${product.name}`,body:{payment_method_id:paymentMethodId,amount_cents:Math.round(product.amount*100),description:product.name,metadata:{offer:'cashtap-ai',order_id:String(orderId)}}});
+  if(data.status&&data.status!=='succeeded')throw Error('Payment was not approved.');
+  return{transactionId:String(data.charge_id||data.transaction_id||''),responseCode:data.status||'succeeded'};
+}
+async function commasRefund({transactionId,amount,idempotencyKey}){const data=await commasRequest(`/checkout-sessions/transactions/${encodeURIComponent(transactionId)}/refund`,{method:'POST',idempotencyKey,body:{amount_cents:Math.round(amount*100),reason:'Customer requested refund'}});return{transactionId:String(data.refund_id||transactionId),action:'refund'}}
 let refundSyncAt=0,refundSyncPromise,refundSyncStatus={ok:null,message:'Not checked'};
 let mxSyncAt=0,mxSyncPromise,mxSyncStatus={ok:null,message:'Not checked'};
 async function syncNmiRefunds(){
@@ -154,7 +180,7 @@ async function api(req,res,url) {
     }
     if(req.method==='GET'&&url.pathname==='/api/admin/system-audit'){
       const identity=await one(`SELECT current_database() database,current_user db_user`),orderProducts=await many(`SELECT product_id,product_name,MIN(amount) min_amount,MAX(amount) max_amount,COUNT(*)::int records FROM orders GROUP BY 1,2 ORDER BY 1,2`),databaseFingerprint=crypto.createHash('sha256').update(process.env.DATABASE_URL||'missing').digest('hex').slice(0,16);
-      return json(res,200,{offer:'cashtap-ai',gateway:'authorize_net',legacyGateway:'nmi',database:{...identity,fingerprint:databaseFingerprint},catalog:products,orderProducts});
+      return json(res,200,{offer:'cashtap-ai',gateway:'commas',legacyGateway:'authorize_net',database:{...identity,fingerprint:databaseFingerprint},catalog:products,orderProducts});
     }
     if(req.method==='GET'&&url.pathname==='/api/admin/orders'){const params=[r.start,r.end,q],where=`o.updated_at BETWEEN $1 AND $2 AND ($3='' OR CONCAT_WS(' ',l.first_name,l.last_name) ILIKE '%'||$3||'%' OR l.email ILIKE '%'||$3||'%' OR l.phone ILIKE '%'||$3||'%')`,total=Number((await one(`SELECT COUNT(*) total FROM orders o JOIN leads l ON l.id=o.lead_id WHERE ${where}`,params)).total),items=await many(`SELECT o.*,l.first_name,l.last_name,l.email,l.phone FROM orders o JOIN leads l ON l.id=o.lead_id WHERE ${where} ORDER BY o.updated_at DESC LIMIT $4 OFFSET $5`,[...params,limit,offset]);return json(res,200,{items,pagination:{page,pageSize:limit,total,pages:Math.max(1,Math.ceil(total/limit))},range:r})}
     const sold=`SELECT l.id,l.first_name,l.last_name,l.email,l.phone,COUNT(o.id)::int purchase_count,COUNT(o.id) FILTER(WHERE o.transaction_id IS NOT NULL AND o.amount>o.refunded_amount)::int refundable_count,COALESCE(SUM(GREATEST(0,o.amount-o.refunded_amount)) FILTER(WHERE o.transaction_id IS NOT NULL),0) refundable_amount,COALESCE(SUM(o.amount),0) gross_sales,STRING_AGG(o.product_name,', ' ORDER BY o.created_at) products,MIN(o.created_at) first_purchase_at,MAX(o.updated_at) last_purchase_at,COUNT(o.id) FILTER(WHERE o.refunded_amount>0)::int refund_count,COALESCE(SUM(o.refunded_amount),0) refund_amount,COALESCE(SUM(o.amount-o.refunded_amount),0) net_sales FROM leads l JOIN orders o ON o.lead_id=l.id AND o.status='paid' GROUP BY l.id`;
@@ -208,7 +234,7 @@ async function api(req,res,url) {
       const remaining=Number(current.amount)-Number(current.refunded_amount||0),requested=input.amount==null||input.amount===''?remaining:Number(input.amount),amount=Math.round(requested*100)/100;if(!Number.isFinite(amount)||amount<=0||amount>remaining)return json(res,400,{error:'Invalid refund amount'});
       const reserved=(await run(`UPDATE orders SET refunded_amount=refunded_amount+$1,refund_status='processing',refund_updated_at=NOW() WHERE id=$2 AND status='paid' AND refund_status<>'processing' AND amount-refunded_amount >= $1 RETURNING *`,[amount,orderId]))[0];if(!reserved)return json(res,409,{error:'Refund exceeds the remaining balance or another refund is processing'});
       let audit;try{audit=(await run(`INSERT INTO refunds(order_id,lead_id,amount,status,original_transaction_id,created_at,updated_at) VALUES($1,$2,$3,'processing',$4,NOW(),NOW()) RETURNING *`,[orderId,reserved.lead_id,amount,reserved.transaction_id]))[0]}catch(error){await run(`UPDATE orders SET refunded_amount=GREATEST(0,refunded_amount-$1),refund_status=CASE WHEN refunded_amount-$1<=0 THEN '' ELSE 'partially_refunded' END,refund_updated_at=NOW() WHERE id=$2`,[amount,orderId]);throw error}
-      const gateway=reserved.gateway||'nmi';let result;try{result=gateway==='authorize_net'?await refundOrVoid({transactionId:reserved.transaction_id,amount,invoice:`CTA-R-${audit.id}`}):await refundTransaction({transactionId:reserved.transaction_id,amount})}catch(error){await run(`UPDATE refunds SET status='failed',response_message=$1,updated_at=NOW() WHERE id=$2`,[String(error.message).slice(0,500),audit.id]);await run(`UPDATE orders SET refunded_amount=GREATEST(0,refunded_amount-$1),refund_status=CASE WHEN refunded_amount-$1<=0 THEN '' ELSE 'partially_refunded' END,refund_updated_at=NOW() WHERE id=$2`,[amount,orderId]);return json(res,409,{error:error.message})}
+      const gateway=reserved.gateway||'nmi';let result;try{result=gateway==='commas'?await commasRefund({transactionId:reserved.transaction_id,amount,idempotencyKey:`CTA-R-${audit.id}`}):gateway==='authorize_net'?await refundOrVoid({transactionId:reserved.transaction_id,amount,invoice:`CTA-R-${audit.id}`}):await refundTransaction({transactionId:reserved.transaction_id,amount})}catch(error){await run(`UPDATE refunds SET status='failed',response_message=$1,updated_at=NOW() WHERE id=$2`,[String(error.message).slice(0,500),audit.id]);await run(`UPDATE orders SET refunded_amount=GREATEST(0,refunded_amount-$1),refund_status=CASE WHEN refunded_amount-$1<=0 THEN '' ELSE 'partially_refunded' END,refund_updated_at=NOW() WHERE id=$2`,[amount,orderId]);return json(res,409,{error:error.message})}
       const action=result.action||'refund';try{await run(`UPDATE refunds SET action=$1,status='succeeded',gateway_transaction_id=$2,response_message='Refunded successfully',updated_at=NOW() WHERE id=$3`,[action,result.transactionId,audit.id]);await run(`UPDATE orders SET refund_status=CASE WHEN refunded_amount>=amount THEN 'refunded' ELSE 'partially_refunded' END,refund_updated_at=NOW() WHERE id=$1`,[orderId]);await addEvent(reserved.lead_id,'refund',{value:amount,product_id:reserved.product_id,transaction_id:result.transactionId,metadata:{gateway,action,order_id:orderId,original_transaction_id:reserved.transaction_id}})}catch(error){console.error(`${gateway} refund succeeded but dashboard audit failed`,error);return json(res,200,{ok:true,action,amount,transactionId:result.transactionId,warning:'The gateway completed the refund, but dashboard synchronization requires review.'})}
       return json(res,200,{ok:true,action,amount,transactionId:result.transactionId});
     }
@@ -216,7 +242,10 @@ async function api(req,res,url) {
     return json(res,404,{error:'Not found'});
   }
   if(req.method==='GET'&&url.pathname==='/api/fdid/config')return json(res,200,{clientId:String(process.env.FD_CLIENT_ID||'').trim()});
-  if(req.method==='GET' && url.pathname==='/api/checkout/config') return json(res,200,{gateway:'authorize_net',apiLoginId:process.env.AUTHORIZE_NET_API_LOGIN_ID||'',publicClientKey:process.env.AUTHORIZE_NET_PUBLIC_CLIENT_KEY||'',environment:process.env.AUTHORIZE_NET_ENV||'production',product:{name:products.front.name,amount:products.front.amount}});
+  if(req.method==='GET' && url.pathname==='/api/checkout/config') {
+    if(!process.env.COMMAS_API_KEY||!process.env.COMMAS_EMBED_SECRET)return json(res,503,{error:'Secure checkout is not configured'});
+    return json(res,200,{gateway:'commas',creatorId:commasCreator,productId:commasFrontProduct,checkoutSessionSecret:process.env.COMMAS_EMBED_SECRET,environment:'production',product:{name:products.front.name,amount:products.front.amount}});
+  }
   if(req.method==='GET' && url.pathname.startsWith('/api/player/')) {
     const player=url.pathname.match(/^\/api\/player\/([a-z0-9]+)\.js$/)?.[1];
     if(!player) return json(res,404,{error:'Not found'});
@@ -225,7 +254,24 @@ async function api(req,res,url) {
     const script=(await response.text()).replaceAll('https://explodely.com/p/464145644','/checkout');
     res.writeHead(200,{'content-type':'text/javascript; charset=utf-8','cache-control':'public, max-age=300'}); return res.end(script);
   }
-  if(req.method==='POST' && url.pathname==='/api/checkout') {
+  if(req.method==='POST'&&url.pathname==='/api/checkout/commas-complete'){
+    try{
+      const input=await body(req),transactionId=clean(input.transactionId);if(!transactionId)return json(res,400,{error:'Missing payment confirmation'});
+      const transaction=await commasRequest(`/transactions/${encodeURIComponent(transactionId)}`),transactionProduct=String(transaction.product?.id||transaction.service?.id||''),amount=Number(transaction.amount);
+      if(transactionProduct!==commasFrontProduct||Math.abs(amount-products.front.amount)>.001)throw Error('Payment confirmation did not match this offer');
+      const buyer=transaction.fan||transaction.customer||{},fullName=clean(buyer.name),parts=fullName.split(/\s+/),firstName=clean(input.first_name)||parts.shift()||'',lastName=clean(input.last_name)||parts.join(' '),customer={first_name:firstName,last_name:lastName,email:clean(buyer.email)||clean(input.email),phone:clean(buyer.phone)||clean(input.phone),address:clean(input.address),city:clean(input.city),state:clean(input.state),zip:clean(input.zip)};
+      if(!customer.first_name||!customer.last_name||!customer.email||!customer.phone||!customer.address||!customer.city||!customer.state||!customer.zip)throw Error('Complete all contact and billing fields');
+      const {lead}=await upsertLead({...customer,source:'checkout',landing_page:'/checkout'}),profile=await commasProfile(customer.email),stamp=transaction.transaction_date||new Date().toISOString();
+      let order=await one(`SELECT * FROM orders WHERE lead_id=$1 AND product_id='front'`,[lead.id]);
+      if(order)await run(`UPDATE orders SET status='paid',gateway='commas',transaction_id=$1,response_code='succeeded',response_message='Approved',updated_at=$2 WHERE id=$3`,[transactionId,stamp,order.id]);
+      else order=(await run(`INSERT INTO orders(lead_id,product_id,product_name,amount,status,gateway,transaction_id,response_code,response_message,created_at,updated_at) VALUES($1,'front',$2,$3,'paid','commas',$4,'succeeded','Approved',$5,$5) RETURNING *`,[lead.id,products.front.name,products.front.amount,transactionId,stamp]))[0];
+      await run(`INSERT INTO gateway_profiles(lead_id,gateway,customer_profile_id,payment_profile_id,created_at,updated_at) VALUES($1,'commas',$2,$3,NOW(),NOW()) ON CONFLICT(lead_id) DO UPDATE SET gateway='commas',customer_profile_id=excluded.customer_profile_id,payment_profile_id=excluded.payment_profile_id,updated_at=NOW()`,[lead.id,profile.customerId,profile.paymentMethodId]);
+      await addEvent(lead.id,'sale',{value:products.front.amount,product_id:'front',transaction_id:transactionId,metadata:{gateway:'commas'}});
+      setSession(res,{...customer,gateway:'commas',customerProfileId:profile.customerId,paymentProfileId:profile.paymentMethodId,purchased:['front'],createdAt:Date.now()});
+      return json(res,200,{ok:true,next:products.front.next,transactionId});
+    }catch(error){return json(res,error.status===404?404:409,{error:error.message})}
+  }
+  if(req.method==='POST' && url.pathname==='/api/checkout/authorize-disabled') {
     const input=await body(req);
     if(!input.consent) return json(res,400,{error:'Payment authorization is required'});
     if(!input.opaqueData?.dataDescriptor||!input.opaqueData?.dataValue) return json(res,400,{error:'Secure card token is required'});
@@ -244,10 +290,10 @@ async function api(req,res,url) {
     if(!session) return json(res,401,{error:'Your secure checkout session expired. Please complete the initial checkout again.'});
     if(!product || input.product==='front') return json(res,400,{error:'Unknown upgrade'});
     if(session.purchased.includes(input.product)) return json(res,200,{ok:true,next:product.next,alreadyPurchased:true});
-    const {lead}=await upsertLead({...session,source:'checkout'}),profile=await one(`SELECT * FROM gateway_profiles WHERE lead_id=$1 AND gateway='authorize_net'`,[lead.id]);if(!profile)return json(res,409,{error:'Authorize.Net payment profile is unavailable. Please contact support.'});let order=(await run(`INSERT INTO orders(lead_id,product_id,product_name,amount,status,gateway,created_at,updated_at) VALUES($1,$2,$3,$4,'pending','authorize_net',NOW(),NOW()) ON CONFLICT(lead_id,product_id) DO UPDATE SET status='pending',gateway='authorize_net',updated_at=NOW() RETURNING *`,[lead.id,input.product,product.name,product.amount]))[0];
+    const {lead}=await upsertLead({...session,source:'checkout'}),profile=await one(`SELECT * FROM gateway_profiles WHERE lead_id=$1 AND gateway='commas'`,[lead.id]);if(!profile)return json(res,409,{error:'Your saved payment method is unavailable. Please contact support.'});let order=(await run(`INSERT INTO orders(lead_id,product_id,product_name,amount,status,gateway,created_at,updated_at) VALUES($1,$2,$3,$4,'pending','commas',NOW(),NOW()) ON CONFLICT(lead_id,product_id) DO UPDATE SET status='pending',gateway='commas',updated_at=NOW() RETURNING *`,[lead.id,input.product,product.name,product.amount]))[0];
     try {
-      const payment=await chargeProfile({product,customerProfileId:profile.customer_profile_id,paymentProfileId:profile.payment_profile_id,invoice:invoice(input.product)});
-      await run(`UPDATE orders SET status='paid',transaction_id=$1,response_code=$2,response_message='Approved',updated_at=NOW() WHERE id=$3`,[payment.transactionId,payment.responseCode,order.id]);await addEvent(lead.id,'sale',{value:product.amount,product_id:input.product,transaction_id:payment.transactionId,metadata:{gateway:'authorize_net',one_click:true}});
+      const payment=await commasCharge({product,customerId:profile.customer_profile_id,paymentMethodId:profile.payment_profile_id,orderId:order.id});
+      await run(`UPDATE orders SET status='paid',transaction_id=$1,response_code=$2,response_message='Approved',updated_at=NOW() WHERE id=$3`,[payment.transactionId,payment.responseCode,order.id]);await addEvent(lead.id,'sale',{value:product.amount,product_id:input.product,transaction_id:payment.transactionId,metadata:{gateway:'commas',one_click:true}});
       setSession(res,{...session,purchased:[...session.purchased,input.product]});
       return json(res,200,{ok:true,next:product.next,transactionId:payment.transactionId});
     } catch(error) {await run(`UPDATE orders SET status='declined',response_code=$1,response_message=$2,updated_at=NOW() WHERE id=$3`,[error.code||'',error.message,order.id]);return json(res,402,{error:error.message,code:error.code||'declined'}); }
