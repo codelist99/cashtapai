@@ -14,7 +14,7 @@ const root = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.env.PORT || 3000);
 const owner = 'e9cd97bc-7bc8-4a23-bb2f-224a56a84d6b';
 const secret = process.env.SESSION_SECRET || process.env.AUTHORIZE_NET_TRANSACTION_KEY || process.env.NMI_PRIVATE_KEY || 'configure-session-secret';
-const commasBase='https://www.fanbasis.com/public-api',commasCreator='impact-edge-llc',commasFrontProduct=process.env.COMMAS_FRONT_PRODUCT_ID||'84xY3';
+const commasBase='https://www.fanbasis.com/public-api',commasCreator=process.env.COMMAS_CREATOR_ID||'impact-edge-llc',commasFrontProduct=process.env.COMMAS_FRONT_PRODUCT_ID||'84xY3';
 async function commasRequest(route,{method='GET',body:payload,idempotencyKey}={}){
   const attempts=method==='GET'&&route.startsWith('/transactions/')?12:1;let lastError;
   for(let attempt=0;attempt<attempts;attempt++){
