@@ -123,7 +123,28 @@ const products = Object.freeze({
   oto7_discount: { name:'Full Turnkey Reseller & License Rights Edition - Special Offer', amount:67, next:'/thankyou-e' }
 });
 
+const paymentAuthorizationVersion='cashtap-payment-authorization-v1-2026-12-29';
+const paymentAuthorizationText=[
+  'Payment Authorization & Fraudulent Chargeback Agreement',
+  '',
+  'By checking this box and completing my purchase, I acknowledge and agree to the following:',
+  '',
+  'Payment Authorization: I authorize this $17 one-time charge and the secure storage of my payment method with Commas for optional one-click upgrades that I voluntarily select and authorize on subsequent pages.',
+  '',
+  'Transaction Verification: I acknowledge that transaction information, including my IP address, device information, payment authentication records, checkout acceptance, and purchase history, may be recorded and retained for transaction verification, security, and fraud prevention.',
+  '',
+  "Refunds and Customer Support: I understand that I may contact customer support directly for assistance, billing concerns, or refund requests in accordance with the company's refund policy.",
+  '',
+  'Fraudulent Chargebacks: I understand that knowingly submitting a false or fraudulent payment dispute, misrepresenting an authorized transaction as unauthorized, or intentionally seeking duplicate reimbursement constitutes prohibited conduct.',
+  '',
+  'Legal Action and Financial Liability: In the event of an intentionally fraudulent dispute, the company reserves the right to contest the chargeback, submit supporting evidence to financial institutions, refer the matter to legal counsel, and pursue all available legal remedies. Where legally permitted and enforceable, the company may seek recovery of up to $500 in reasonable administrative and investigative expenses, as well as additional actual damages, chargeback fees, collection expenses, court costs, and reasonable attorney fees.',
+  '',
+  'Acknowledgment: By checking this box, I confirm that I am authorized to use the payment method provided, that I am voluntarily completing this purchase, and that I have read, understood, and accepted these terms. Nothing in this agreement limits my lawful consumer protection or legitimate payment dispute rights.'
+].join('\n');
+const paymentAuthorizationSha256=crypto.createHash('sha256').update(paymentAuthorizationText).digest('hex');
+
 const clean = value => String(value ?? '').trim();
+const clientIp = req => clean(req.headers['x-forwarded-for']).split(',')[0] || clean(req.headers['x-real-ip']);
 const json = (res, status, payload) => { res.writeHead(status, {'content-type':'application/json; charset=utf-8','cache-control':'no-store'}); res.end(JSON.stringify(payload)); };
 const body = async req => { let raw=''; for await (const chunk of req) { raw+=chunk; if(raw.length>1e6) throw Error('Payload too large'); } return raw ? JSON.parse(raw) : {}; };
 const sign = value => crypto.createHmac('sha256', secret).update(value).digest('base64url');
@@ -279,22 +300,24 @@ async function api(req,res,url) {
   if(req.method==='POST'&&url.pathname==='/api/checkout/commas-complete'){
     try{
       const input=await body(req),transactionId=clean(input.transactionId);if(!transactionId)return json(res,400,{error:'Missing payment confirmation'});
-      const transaction=await commasRequest(`/transactions/${encodeURIComponent(transactionId)}`),transactionProduct=String(transaction.product?.id||transaction.service?.id||''),amount=Number(transaction.amount);
+      const transaction=await commasRequest(`/transactions/${encodeURIComponent(transactionId)}`),transactionProduct=String(transaction.product?.id||transaction.service?.id||''),amount=Number(transaction.amount),transactionStatus=clean(transaction.status||transaction.payment_status).toLowerCase(),currency=clean(transaction.currency).toUpperCase()||'USD';
       if(transactionProduct!==commasFrontProduct||Math.abs(amount-products.front.amount)>.001)throw Error('Payment confirmation did not match this offer');
       const buyer=transaction.fan||transaction.customer||{},fullName=clean(buyer.name),parts=fullName.split(/\s+/),firstName=clean(input.first_name)||parts.shift()||'',lastName=clean(input.last_name)||parts.join(' '),customer={first_name:firstName,last_name:lastName,email:clean(buyer.email)||clean(input.email),phone:clean(buyer.phone)||clean(input.phone),address:clean(input.address),city:clean(input.city),state:clean(input.state),zip:clean(input.zip)};
       if(!customer.first_name||!customer.last_name||!customer.email||!customer.phone||!customer.address||!customer.city||!customer.state||!customer.zip)throw Error('Complete all contact and billing fields');
-      const {lead}=await upsertLead({...customer,source:'checkout',landing_page:'/checkout'}),stamp=transaction.transaction_date||new Date().toISOString();
+      const {lead}=await upsertLead({...customer,source:'checkout',landing_page:'/checkout',ip:clientIp(req)}),profile=await commasProfile(customer.email),stamp=transaction.transaction_date||new Date().toISOString();
       let order=await one(`SELECT * FROM orders WHERE lead_id=$1 AND product_id='front'`,[lead.id]);
       const alreadyRecorded=order?.status==='paid'&&String(order.transaction_id)===transactionId;
       if(order)await run(`UPDATE orders SET status='paid',gateway='commas',merchant_account=$1,transaction_id=$2,response_code='succeeded',response_message='Approved',updated_at=$3 WHERE id=$4`,[commasMerchantAccount,transactionId,stamp,order.id]);
       else order=(await run(`INSERT INTO orders(lead_id,product_id,product_name,amount,status,gateway,merchant_account,transaction_id,response_code,response_message,created_at,updated_at) VALUES($1,'front',$2,$3,'paid','commas',$4,$5,'succeeded','Approved',$6,$6) RETURNING *`,[lead.id,products.front.name,products.front.amount,commasMerchantAccount,transactionId,stamp]))[0];
-      if(!alreadyRecorded)await addEvent(lead.id,'sale',{value:products.front.amount,product_id:'front',transaction_id:transactionId,metadata:{gateway:'commas',merchant_account:commasMerchantAccount}});
-      let profile;
-      try{profile=await commasProfile(customer.email)}catch(error){
-        console.error('Approved Commas sale has no reusable payment authorization',transactionId,error.message);
-        setSession(res,{...customer,gateway:'commas',purchased:['front'],createdAt:Date.now()});
-        return json(res,200,{ok:true,next:'/thankyou-e',transactionId,oneClick:false});
+      const explicitAuthorization=input.payment_authorization_accepted===true&&clean(input.payment_authorization_version)===paymentAuthorizationVersion;
+      const transactionSucceeded=!transactionStatus||['approved','captured','completed','paid','success','successful','succeeded'].includes(transactionStatus);
+      if(explicitAuthorization&&transactionSucceeded){
+        const suppliedAcceptedAt=clean(input.payment_authorization_accepted_at),clientAcceptedAt=suppliedAcceptedAt&&!Number.isNaN(Date.parse(suppliedAcceptedAt))?new Date(suppliedAcceptedAt).toISOString():null;
+        try{
+          await run(`INSERT INTO payment_authorization_acceptances(transaction_id,order_id,lead_id,agreement_version,agreement_text,agreement_sha256,client_accepted_at,transaction_at,ip,user_agent,product_id,gateway_product_id,product_name,amount,currency,customer_snapshot) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'front',$11,$12,$13,$14,$15::jsonb) ON CONFLICT(transaction_id) DO NOTHING`,[transactionId,order.id,lead.id,paymentAuthorizationVersion,paymentAuthorizationText,paymentAuthorizationSha256,clientAcceptedAt,stamp,clientIp(req),clean(req.headers['user-agent']).slice(0,1000),commasFrontProduct,products.front.name,amount,currency,JSON.stringify(customer)]);
+        }catch{console.error('Payment authorization audit write failed')}
       }
+      if(!alreadyRecorded)await addEvent(lead.id,'sale',{value:products.front.amount,product_id:'front',transaction_id:transactionId,metadata:{gateway:'commas',merchant_account:commasMerchantAccount}});
       await run(`INSERT INTO gateway_profiles(lead_id,gateway,customer_profile_id,payment_profile_id,created_at,updated_at) VALUES($1,'commas',$2,$3,NOW(),NOW()) ON CONFLICT(lead_id) DO UPDATE SET gateway='commas',customer_profile_id=excluded.customer_profile_id,payment_profile_id=excluded.payment_profile_id,updated_at=NOW()`,[lead.id,profile.customerId,profile.paymentMethodId]);
       setSession(res,{...customer,gateway:'commas',customerProfileId:profile.customerId,paymentProfileId:profile.paymentMethodId,purchased:['front'],createdAt:Date.now()});
       return json(res,200,{ok:true,next:products.front.next,transactionId});
@@ -306,7 +329,7 @@ async function api(req,res,url) {
     if(!input.opaqueData?.dataDescriptor||!input.opaqueData?.dataValue) return json(res,400,{error:'Secure card token is required'});
     const customer={first_name:clean(input.first_name),last_name:clean(input.last_name),email:clean(input.email),phone:clean(input.phone),address:clean(input.address),city:clean(input.city),state:clean(input.state),zip:clean(input.zip)};
     if(!customer.first_name||!customer.last_name||!customer.email||!customer.phone||!customer.address||!customer.city||!customer.state||!customer.zip) return json(res,400,{error:'Complete all contact and billing fields'});
-    const {lead}=await upsertLead({...customer,source:'checkout',landing_page:'/checkout'});let order=(await run(`INSERT INTO orders(lead_id,product_id,product_name,amount,status,gateway,created_at,updated_at) VALUES($1,'front',$2,$3,'pending','authorize_net',NOW(),NOW()) ON CONFLICT(lead_id,product_id) DO UPDATE SET status='pending',gateway='authorize_net',updated_at=NOW() RETURNING *`,[lead.id,products.front.name,products.front.amount]))[0];
+    const {lead}=await upsertLead({...customer,source:'checkout',landing_page:'/checkout',ip:clientIp(req)});let order=(await run(`INSERT INTO orders(lead_id,product_id,product_name,amount,status,gateway,created_at,updated_at) VALUES($1,'front',$2,$3,'pending','authorize_net',NOW(),NOW()) ON CONFLICT(lead_id,product_id) DO UPDATE SET status='pending',gateway='authorize_net',updated_at=NOW() RETURNING *`,[lead.id,products.front.name,products.front.amount]))[0];
     try {
       const payment=await chargeOpaque({product:products.front,opaqueData:input.opaqueData,customer,invoice:invoice('front')});
       await run(`UPDATE orders SET status='paid',transaction_id=$1,response_code=$2,response_message='Approved',updated_at=NOW() WHERE id=$3`,[payment.transactionId,payment.responseCode,order.id]);if(payment.customerProfileId&&payment.paymentProfileId)await run(`INSERT INTO gateway_profiles(lead_id,gateway,customer_profile_id,payment_profile_id,created_at,updated_at) VALUES($1,'authorize_net',$2,$3,NOW(),NOW()) ON CONFLICT(lead_id) DO UPDATE SET gateway='authorize_net',customer_profile_id=excluded.customer_profile_id,payment_profile_id=excluded.payment_profile_id,updated_at=NOW()`,[lead.id,payment.customerProfileId,payment.paymentProfileId]);await addEvent(lead.id,'sale',{value:products.front.amount,product_id:'front',transaction_id:payment.transactionId,metadata:{gateway:'authorize_net'}});
@@ -319,7 +342,7 @@ async function api(req,res,url) {
     if(!session) return json(res,401,{error:'Your secure checkout session expired. Please complete the initial checkout again.'});
     if(!product || input.product==='front') return json(res,400,{error:'Unknown upgrade'});
     if(session.purchased.includes(input.product)) return json(res,200,{ok:true,next:product.next,alreadyPurchased:true});
-    const {lead}=await upsertLead({...session,source:'checkout'}),profile=await one(`SELECT * FROM gateway_profiles WHERE lead_id=$1 AND gateway='commas'`,[lead.id]);if(!profile)return json(res,409,{error:'Your saved payment method is unavailable. Please contact support.'});let order=(await run(`INSERT INTO orders(lead_id,product_id,product_name,amount,status,gateway,merchant_account,created_at,updated_at) VALUES($1,$2,$3,$4,'pending','commas',$5,NOW(),NOW()) ON CONFLICT(lead_id,product_id) DO UPDATE SET status='pending',gateway='commas',merchant_account=excluded.merchant_account,updated_at=NOW() RETURNING *`,[lead.id,input.product,product.name,product.amount,commasMerchantAccount]))[0];
+    const {lead}=await upsertLead({...session,source:'checkout',ip:clientIp(req)}),profile=await one(`SELECT * FROM gateway_profiles WHERE lead_id=$1 AND gateway='commas'`,[lead.id]);if(!profile)return json(res,409,{error:'Your saved payment method is unavailable. Please contact support.'});let order=(await run(`INSERT INTO orders(lead_id,product_id,product_name,amount,status,gateway,merchant_account,created_at,updated_at) VALUES($1,$2,$3,$4,'pending','commas',$5,NOW(),NOW()) ON CONFLICT(lead_id,product_id) DO UPDATE SET status='pending',gateway='commas',merchant_account=excluded.merchant_account,updated_at=NOW() RETURNING *`,[lead.id,input.product,product.name,product.amount,commasMerchantAccount]))[0];
     try {
       const payment=await commasCharge({product,customerId:profile.customer_profile_id,paymentMethodId:profile.payment_profile_id,orderId:order.id});
       await run(`UPDATE orders SET status='paid',merchant_account=$1,transaction_id=$2,response_code=$3,response_message='Approved',updated_at=NOW() WHERE id=$4`,[commasMerchantAccount,payment.transactionId,payment.responseCode,order.id]);await addEvent(lead.id,'sale',{value:product.amount,product_id:input.product,transaction_id:payment.transactionId,metadata:{gateway:'commas',merchant_account:commasMerchantAccount,one_click:true}});
@@ -328,7 +351,7 @@ async function api(req,res,url) {
     } catch(error) {await run(`UPDATE orders SET status='declined',response_code=$1,response_message=$2,updated_at=NOW() WHERE id=$3`,[error.code||'',error.message,order.id]);return json(res,402,{error:error.message,code:error.code||'declined'}); }
   }
   if(req.method==='POST'&&url.pathname==='/api/events'){const input=await body(req);await addEvent(null,clean(input.type)||'event',{page:clean(input.page),metadata:input});return json(res,201,{ok:true})}
-  if(req.method==='POST'&&url.pathname==='/api/leads'){const input=await body(req),result=await upsertLead(input);await addEvent(result.lead.id,'opt_in',{page:input.landing_page,metadata:input});return json(res,201,{ok:true,id:Number(result.lead.id)})}
+  if(req.method==='POST'&&url.pathname==='/api/leads'){const input=await body(req),result=await upsertLead({...input,ip:clientIp(req)});await addEvent(result.lead.id,'opt_in',{page:input.landing_page,metadata:input});return json(res,201,{ok:true,id:Number(result.lead.id)})}
   return json(res,404,{error:'Not found'});
 }
 
