@@ -5,6 +5,7 @@ import { neon } from '@neondatabase/serverless';
 import {
   CAMPAIGN,
   buildGlobalAudience,
+  campaignCandidatesJson,
   campaignDedupeKey,
   normalizeEmail,
   numericSummary,
@@ -174,10 +175,25 @@ async function queueTests() {
   return numericSummary(results);
 }
 
+async function readCampaignStatuses() {
+  const summary = {};
+  for (const [source, sql] of Object.entries(databases)) {
+    const rows = await sql.query(`SELECT status,COUNT(*)::int count
+      FROM messages
+      WHERE dedupe_key LIKE $1 OR dedupe_key LIKE $2
+      GROUP BY status`, [
+      `campaign:${CAMPAIGN.key}:${source}:%`,
+      `campaign:${CAMPAIGN.key}:test:${source}:%`
+    ]);
+    for (const row of rows) summary[`${source}Campaign${String(row.status || 'unknown').replace(/[^a-z0-9]+/gi, '_')}`] = Number(row.count || 0);
+  }
+  return numericSummary(summary);
+}
+
 async function executeCampaign(snapshot) {
   if (!snapshot.executable) throw new Error('Campaign preflight did not pass');
   const scheduledAt = new Date(Date.now() + 2 * 60 * 1000).toISOString();
-  const qCandidates = JSON.stringify(snapshot.audience.bySource.qlabs);
+  const qCandidates = campaignCandidatesJson(snapshot.audience.bySource.qlabs);
   const qResult = await databases.qlabs.transaction(tx => [tx.query(`WITH fingerprint AS (
       SELECT
         COUNT(*)::int total,
@@ -228,7 +244,7 @@ async function executeCampaign(snapshot) {
   ])]);
   if (Number(qResult[0][0]?.guard_passed) !== 1) throw new Error('Malformed QLabs queue fingerprint changed');
 
-  const cashCandidates = JSON.stringify(snapshot.audience.bySource.cashtap);
+  const cashCandidates = campaignCandidatesJson(snapshot.audience.bySource.cashtap);
   const cashResult = await databases.cashtap.transaction(tx => [tx.query(queueCandidateSql, [
     cashCandidates,
     CAMPAIGN.subject,
@@ -248,7 +264,7 @@ try {
   await configure();
   const snapshot = await readSnapshot();
   if (mode === 'dry-run') {
-    console.log(JSON.stringify(numericSummary({ ...snapshot.audience.counts, ...snapshot.readiness }), null, 2));
+    console.log(JSON.stringify(numericSummary({ ...snapshot.audience.counts, ...snapshot.readiness, ...await readCampaignStatuses() }), null, 2));
   } else if (mode === 'queue-tests') {
     if (snapshot.readiness.schemaReadySources !== 2) throw new Error('Campaign message dedupe schema is not ready');
     console.log(JSON.stringify(await queueTests(), null, 2));

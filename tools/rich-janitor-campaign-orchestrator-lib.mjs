@@ -22,6 +22,12 @@ export const emailSha256 = value => createHash('sha256').update(normalizeEmail(v
 export const campaignDedupeKey = (source, email, test = false) =>
   `campaign:${CAMPAIGN.key}:${test ? 'test:' : ''}${source}:${emailSha256(email)}`;
 
+export const campaignCandidatesJson = rows => JSON.stringify((rows || []).map(row => ({
+  lead_id: String(row.leadId),
+  email: normalizeEmail(row.email),
+  dedupe_key: String(row.dedupeKey)
+})));
+
 export function parseOrchestratorMode(argv = []) {
   const allowed = new Set(['--dry-run', '--queue-tests', '--execute']);
   const unknown = argv.filter(argument => !allowed.has(argument));

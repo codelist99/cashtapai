@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   CAMPAIGN,
   buildGlobalAudience,
+  campaignCandidatesJson,
   campaignDedupeKey,
   parseOrchestratorMode
 } from '../tools/rich-janitor-campaign-orchestrator-lib.mjs';
@@ -55,4 +56,9 @@ test('dedupe keys contain a SHA-256 digest instead of the recipient address', ()
   assert.equal(key.includes('person@example.com'), false);
   assert.equal(key, campaignDedupeKey('cashtap', 'person@example.com'));
   assert.notEqual(key, campaignDedupeKey('qlabs', 'person@example.com'));
+});
+
+test('database candidates use the exact snake-case fields expected by jsonb_to_recordset', () => {
+  const payload=JSON.parse(campaignCandidatesJson([{leadId:'42',email:' Person@Example.com ',dedupeKey:'campaign:key'}]));
+  assert.deepEqual(payload,[{lead_id:'42',email:'person@example.com',dedupe_key:'campaign:key'}]);
 });
