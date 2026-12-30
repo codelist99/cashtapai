@@ -10,7 +10,7 @@ export const CAMPAIGN = Object.freeze({
     lastId: 1860,
     count: 832,
     subject: 'The Rich Janitor secret',
-    createdAt: '2026-12-28T00:34:10.854Z',
+    createdAt: '2026-12-28T00:34:10.854955Z',
     scheduledAt: '2026-12-31T00:05:00.000Z'
   })
 });

@@ -80,6 +80,10 @@ async function readSnapshot() {
       WHERE status='sent' AND subject=$1 AND id=$2`, [CAMPAIGN.malformed.subject, CAMPAIGN.malformed.firstId - 1]),
     databases.qlabs.query(`SELECT
         COUNT(*)::int total,
+        COUNT(*) FILTER(WHERE channel='email' AND subject=$1)::int channel_subject,
+        COUNT(*) FILTER(WHERE created_at=$2::timestamptz)::int created_match,
+        COUNT(*) FILTER(WHERE scheduled_at=$3::timestamptz)::int scheduled_match,
+        COUNT(*) FILTER(WHERE body LIKE '%[[video:https://www.getqlabs.dev/rich-janitor-secret|%')::int body_match,
         COUNT(*) FILTER(WHERE channel='email' AND subject=$1
           AND created_at=$2::timestamptz AND scheduled_at=$3::timestamptz
           AND body LIKE '%[[video:https://www.getqlabs.dev/rich-janitor-secret|%')::int matching,
@@ -113,6 +117,11 @@ async function readSnapshot() {
       schemaReadySources: Number(cashSchema) + Number(qSchema),
       malformedQueueReady: Number(malformedReady),
       malformedRows: Number(malformedCounts.total || 0),
+      malformedChannelSubjectRows: Number(malformedCounts.channel_subject || 0),
+      malformedCreatedRows: Number(malformedCounts.created_match || 0),
+      malformedScheduledTimestampRows: Number(malformedCounts.scheduled_match || 0),
+      malformedBodyRows: Number(malformedCounts.body_match || 0),
+      malformedMatchingRows: Number(malformedCounts.matching || 0),
       malformedScheduledRows: Number(malformedCounts.scheduled || 0),
       malformedReplacedRows: Number(malformedCounts.replaced || 0)
     },
