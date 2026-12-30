@@ -366,6 +366,7 @@ async function staticFile(req,res,url) {
   if(rel==='/member-login'||rel==='/member-login/') rel='/public/member-login.html';
   else if(['/dashboard','/create','/vault','/links','/training','/support','/upgrades/dfy','/upgrades/automated','/upgrades/instant','/upgrades/cyber','/upgrades/autopilot','/upgrades/high-ticket','/upgrades/license'].includes(rel)) rel='/public/member.html';
   if(rel==='/') rel='/fe-e/index.html';
+  else if(rel==='/rich-janitor-story'||rel==='/rich-janitor-story/') rel='/public/rich-janitor-story.html';
   else if(rel==='/checkout'||rel==='/checkout/') rel='/public/checkout.html';
   else if(rel.startsWith('/assets/')) rel='/public/'+rel.slice(8);
   else if(!path.extname(rel)) rel=rel.replace(/\/$/,'')+'/index.html';

@@ -47,3 +47,13 @@ test('campaign queue storage and sender enforce dedupe and final eligibility che
   assert.match(automation,/idempotency-key/);
   assert.match(automation,/List-Unsubscribe-Post/);
 });
+
+test('story page is in the deployed public bundle and routes without changing checkout', async () => {
+  const [server,page]=await Promise.all([read('server.mjs'),read('public/rich-janitor-story.html')]);
+  assert.match(server,/rel==='\/rich-janitor-story'/);
+  assert.match(server,/rel='\/public\/rich-janitor-story\.html'/);
+  assert.match(page,/rich-janitor-story\.mp4/);
+  assert.match(page,/rich-janitor-story-poster\.jpg/);
+  assert.match(page,/https:\/\/www\.aicashtap\.online\/checkout/);
+  assert.doesNotMatch(page,/__(?:VIDEO|POSTER)_URL__/);
+});
